@@ -1,9 +1,10 @@
 """Verifiche tecniche - 4 telecamere USB sempre attive, SCATTA salva il fotogramma corrente.
 
-Dipendenze: Python 3.9+  ->  pip install pillow opencv-python
+Dipendenze: Python 3.9+  ->  pip install pillow opencv-python customtkinter
 
 Per scoprire quale indice e' quale camera:  python verifiche_tecniche.py --prova-camere
 """
+import json
 import logging
 import re
 import sys
@@ -11,24 +12,25 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import ttk
+import customtkinter as ctk
 
 import cv2
 import numpy as np
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 # ---------- Costanti ----------
 BG = "#00A0AB"
-GREY = "#D9D9D9"
+GREY = "#eeeeee"
+BLACK = "#333333"
 ORANGE = "#F29100"
+BORDER_RADIUS=26
 N_CAM = 4
-THUMB = (175, 98)        # anteprime a schermo, in 16:9 come i fotogrammi 1920x1080
-INTERVALLO_MS = 40       # ~25 aggiornamenti al secondo delle anteprime
+THUMB_DEFAULT = (320, 180)  # dimensione iniziale 16:9, poi si adatta allo schermo
+RADIUS_CAM = 16             # raggio arrotondamento anteprime telecamere
+INTERVALLO_MS = 40          # ~25 aggiornamenti al secondo delle anteprime
 TIPI_GARA = ["Libere", "Qualifiche", "Sprint", "Gara"]
 
 # ---------- Costanti camere ----------
-# Indice OpenCV di CAM1..CAM4. L'indice 0 e' di norma la webcam integrata del PC: lo si salta, cosi'
-# quella camera non viene mai aperta. Non e' garantito: verifica con  --prova-camere  (vedi sotto).
 CAMERA_INDICI = [1, 2, 3, 4]
 RISOLUZIONE = (1920, 1080)     # (larghezza, altezza) richiesta a ogni camera
 USA_MJPG = True                # la camera comprime lei in MJPG: serve per stare nella banda USB
@@ -47,10 +49,42 @@ else:
 
 log = logging.getLogger("camere")
 
-# Se gira come .exe (PyInstaller) la base e' la cartella dell'exe, altrimenti quella dello script.
-# __file__ nell'exe --onefile punta a una cartella temporanea che sparisce alla chiusura.
 BASE_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 OUT_DIR = BASE_DIR / "scatti"
+ELENCHI_FILE = BASE_DIR / "elenchi.json"
+
+
+def carica_elenchi() -> dict:
+    """Legge gli elenchi salvati (tipo, squadra, suffisso). Se mancano usa i valori di default."""
+    elenchi = {"tipo": list(TIPI_GARA), "squadra": [], "suffisso": []}
+    try:
+        dati = json.loads(ELENCHI_FILE.read_text(encoding="utf-8"))
+        for chiave in elenchi:
+            valori = dati.get(chiave, [])
+            if isinstance(valori, list):
+                for v in valori:
+                    if isinstance(v, str) and v.strip() and v not in elenchi[chiave]:
+                        elenchi[chiave].append(v)
+    except (OSError, ValueError):
+        pass
+    return elenchi
+
+
+def salva_elenchi(elenchi: dict):
+    try:
+        ELENCHI_FILE.write_text(json.dumps(elenchi, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as e:
+        log.warning("Impossibile salvare gli elenchi: %s", e)
+
+
+def arrotonda_immagine(img: Image.Image, raggio: int, bg_hex: str) -> Image.Image:
+    """Arrotonda gli angoli di un'immagine PIL fondendola con lo sfondo della finestra."""
+    maschera = Image.new("L", img.size, 0)
+    draw = ImageDraw.Draw(maschera)
+    draw.rounded_rectangle((0, 0, img.width, img.height), radius=raggio, fill=255)
+    sfondo = Image.new("RGB", img.size, bg_hex)
+    sfondo.paste(img, (0, 0), maschera)
+    return sfondo
 
 
 def pulisci(testo: str) -> str:
@@ -74,12 +108,7 @@ def prossimo_numero(cartella: Path, base: str) -> int:
 
 
 def codifica_jpeg(frame: np.ndarray) -> bytes:
-    """Fotogramma BGR -> byte di un JPEG (qualita' QUALITA_JPEG).
-
-    Si usa imencode + scrittura con Path invece di cv2.imwrite: imwrite sotto Windows non gestisce
-    i percorsi con caratteri non ASCII (accenti nel nome squadra o nella cartella) e in quel caso
-    restituisce False senza alcuna eccezione, cioe' il file semplicemente non viene salvato.
-    """
+    """Fotogramma BGR -> byte di un JPEG (qualita' QUALITA_JPEG)."""
     ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), QUALITA_JPEG])
     if not ok:
         raise RuntimeError("codifica JPEG fallita")
@@ -87,15 +116,7 @@ def codifica_jpeg(frame: np.ndarray) -> bytes:
 
 
 class CameraUSB:
-    """Camera USB reale. Un thread dedicato legge di continuo e tiene l'ultimo fotogramma.
-
-    Perche' un thread per camera:
-    - cap.read() blocca finche' la camera non consegna un fotogramma: 4 read() in fila nel thread
-      di Tkinter congelerebbero la finestra;
-    - il driver accoda i fotogrammi: leggendo solo al click si otterrebbe un fotogramma vecchio.
-      Leggendo sempre, quello in memoria e' al massimo di 1/fps secondi fa.
-    Il thread non tocca mai Tkinter (Tk non e' thread-safe): la GUI chiede solo i dati.
-    """
+    """Camera USB reale. Un thread dedicato legge di continuo e tiene l'ultimo fotogramma."""
     _apertura_lock = threading.Lock()   # una sola camera alla volta negozia formato e risoluzione
 
     def __init__(self, numero: int, indice: int):
@@ -118,9 +139,6 @@ class CameraUSB:
             if not cap.isOpened():
                 cap.release()
                 return None
-            # L'ordine conta: prima il formato (MJPG), poi la risoluzione. Se si imposta prima la
-            # risoluzione la camera puo' restare su YUV non compresso, che a 1080p non passa
-            # nemmeno su un bus USB dedicato a ~30 fps.
             if USA_MJPG:
                 cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, RISOLUZIONE[0])
@@ -140,11 +158,11 @@ class CameraUSB:
             falliti = 0
             try:
                 while not self._stop.is_set():
-                    ok, frame = cap.read()      # ogni read() restituisce un array nuovo: non si sovrascrive
+                    ok, frame = cap.read()
                     if ok and frame is not None:
                         falliti = 0
                         dim = (frame.shape[1], frame.shape[0])
-                        if dim != self.risoluzione:   # si fida del fotogramma, non di cap.get()
+                        if dim != self.risoluzione:
                             self.risoluzione = dim
                             if dim != RISOLUZIONE:
                                 log.warning("CAM%d: risoluzione %dx%d invece di %dx%d",
@@ -153,8 +171,6 @@ class CameraUSB:
                             self._frame = frame
                             self._t_frame = time.monotonic()
                     else:
-                        # un singolo fallimento e' un fotogramma perso: si riprova subito;
-                        # solo una serie consecutiva indica che la camera e' sparita
                         falliti += 1
                         if falliti >= FALLITI_MAX:
                             self.messaggio = "segnale perso"
@@ -162,38 +178,29 @@ class CameraUSB:
                             break
                         time.sleep(0.01)
             finally:
-                cap.release()                   # lo rilascia sempre il thread che l'ha aperta
+                cap.release()
                 with self._lock:
-                    self._frame = None          # niente fotogrammi vecchi spacciati per attuali
+                    self._frame = None
             self._stop.wait(RIPROVA_S)
 
     # ---------- uso dalla GUI ----------
     def frame_bgr(self):
-        """Ultimo fotogramma a piena risoluzione (array BGR di OpenCV) oppure None se la camera
-        non sta consegnando. L'array e' condiviso con il thread: leggerlo si', modificarlo no."""
+        """Ultimo fotogramma a piena risoluzione (array BGR di OpenCV) oppure None."""
         with self._lock:
             if self._frame is None or time.monotonic() - self._t_frame > FRESCO_S:
                 return None
             return self._frame
 
     def miniatura(self, dim) -> Image.Image:
-        """Anteprima per la GUI, con numero camera e risoluzione (solo a schermo, non nei file)."""
+        """Anteprima per la GUI con angoli arrotondati (senza scritte)."""
         frame = self.frame_bgr()
         if frame is None:
-            img = np.full((dim[1], dim[0], 3), 70, np.uint8)
-            self._testo(img, f"CAM {self.numero}", 40, (255, 255, 255))
-            self._testo(img, self.messaggio, 62, (0, 145, 242))
+            img = np.zeros((dim[1], dim[0], 3), np.uint8)  # nero pieno (#000000)
         else:
             img = cv2.resize(frame, dim, interpolation=cv2.INTER_AREA)
-            giusta = self.risoluzione == RISOLUZIONE
-            self._testo(img, f"CAM {self.numero}  {self.risoluzione[0]}x{self.risoluzione[1]}", 12,
-                        (255, 255, 255) if giusta else (0, 145, 242))
-        return Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
 
-    @staticmethod
-    def _testo(img, testo, y, colore):
-        cv2.putText(img, testo, (6, y), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 0), 2, cv2.LINE_AA)
-        cv2.putText(img, testo, (6, y), cv2.FONT_HERSHEY_SIMPLEX, 0.4, colore, 1, cv2.LINE_AA)
+        pil_img = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+        return arrotonda_immagine(pil_img, RADIUS_CAM, BG)
 
     def segnala_stop(self):
         self._stop.set()
@@ -203,12 +210,7 @@ class CameraUSB:
 
 
 def prova_camere(massimo: int = 8):
-    """Apre ogni indice da 0 a massimo-1, salva una foto di prova e stampa cosa ha trovato.
-
-    OpenCV non sa dire se una camera e' interna o esterna: l'unico modo sicuro e' guardare la foto
-    prova_camera_N.jpg (la webcam del PC inquadra te, le altre inquadrano le auto) e mettere in
-    CAMERA_INDICI gli indici di quelle esterne, nell'ordine CAM1..CAM4.
-    """
+    """Apre ogni indice da 0 a massimo-1, salva una foto di prova e stampa cosa ha trovato."""
     for idx in range(massimo):
         cap = cv2.VideoCapture(idx, BACKEND)
         if not cap.isOpened():
@@ -219,7 +221,7 @@ def prova_camere(massimo: int = 8):
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, RISOLUZIONE[0])
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, RISOLUZIONE[1])
         ok, frame = False, None
-        for _ in range(10):   # le prime letture sono spesso nere: la camera sta regolando l'esposizione
+        for _ in range(10):
             ok, frame = cap.read()
         cap.release()
         if ok and frame is not None:
@@ -230,13 +232,16 @@ def prova_camere(massimo: int = 8):
             print(f"indice {idx}: si apre ma non consegna immagini")
 
 
-class App(tk.Tk):
+class App(ctk.CTk):
     def __init__(self):
-        super().__init__()
+        super().__init__(fg_color=BG)
+        ctk.set_appearance_mode("light")
         self.title("Verifiche tecniche")
-        self.configure(bg=BG)
-        self.geometry("790x450")
-        self.resizable(False, False)
+        self.geometry("1280x720")
+        self.minsize(960, 620)
+
+        # Avvia la finestra massimizzata a schermo intero
+        self.after(0, self._massimizza)
 
         self.tipo = tk.StringVar()
         self.squadra = tk.StringVar()
@@ -244,68 +249,168 @@ class App(tk.Tk):
         self.nome_file = tk.StringVar()
         self.stato = tk.StringVar()
 
-        # ogni volta che squadra o suffisso cambiano, ricalcola il nome file
+        self.elenchi = carica_elenchi()
+        self.combo = {}
+        self.variabili = {"tipo": self.tipo, "squadra": self.squadra, "suffisso": self.suffisso}
+
+        self.thumb_dim = THUMB_DEFAULT
+
         self.squadra.trace_add("write", self.aggiorna_nome)
         self.suffisso.trace_add("write", self.aggiorna_nome)
 
         if len(CAMERA_INDICI) != N_CAM or len(set(CAMERA_INDICI)) != N_CAM:
             raise ValueError(f"CAMERA_INDICI deve contenere {N_CAM} indici diversi, non {CAMERA_INDICI}")
-        # le camere si aprono nei loro thread: la finestra compare subito, senza aspettare l'hardware
         self.cams = [CameraUSB(i + 1, idx) for i, idx in enumerate(CAMERA_INDICI)]
-        self.foto = [None] * N_CAM     # riferimenti alle PhotoImage (altrimenti spariscono)
+        self.foto = [None] * N_CAM
 
         self.protocol("WM_DELETE_WINDOW", self.chiudi)
         self.costruisci_ui()
-        self.aggiorna_anteprime()      # avvia il ciclo video
+        self.bind("<Configure>", self.aggiorna_dimensioni)
+        self.aggiorna_anteprime()
+
+    def _massimizza(self):
+        if sys.platform.startswith("win"):
+            self.state("zoomed")
+        else:
+            try:
+                self.attributes("-zoomed", True)
+            except tk.TclError:
+                self.geometry(f"{self.winfo_screenwidth()}x{self.winfo_screenheight()}+0+0")
 
     # ---------- Interfaccia ----------
     def costruisci_ui(self):
-        font_lbl = ("Segoe UI", 12)
-        font_in = ("Segoe UI", 11)
+        font_titolo = ("Segoe UI", 45, "bold")
+        font_lbl = ("Segoe UI", 24, "bold")
+        font_in = ("Segoe UI", 19)
+        font_nome = ("Segoe UI", 21, "bold")
+        font_btn = ("Segoe UI", 24, "bold")
+        font_stato = ("Segoe UI", 17)
 
-        tk.Label(self, text="VERIFICHE TECNICHE", bg=BG, fg="white",
-                 font=("Segoe UI", 12)).grid(row=0, column=0, columnspan=3, pady=(18, 14))
-        for col in range(3):
-            self.columnconfigure(col, weight=1)
+        self.columnconfigure(0, weight=1)
+
+        # Distribuzione verticale equilibrata
+        self.rowconfigure(0, weight=1)
+        self.rowconfigure(3, weight=3)  # riga delle camere prende più spazio verticale
+        self.rowconfigure(4, weight=1)
+        self.rowconfigure(5, weight=1)
+
+        ctk.CTkLabel(
+            self,
+            text="VERIFICHE TECNICHE",
+            fg_color="transparent",
+            text_color="white",
+            font=font_titolo
+        ).grid(row=0, column=0, pady=(24, 12))
+
+        # Contenitore centrato per limitare la distanza massima tra i 3 input
+        box_input = tk.Frame(self, bg=BG)
+        box_input.grid(row=1, column=0)
+
         for col, testo in enumerate(("Tipo di gara", "Squadra", "Suffisso")):
-            tk.Label(self, text=testo, bg=BG, fg="white", font=font_lbl).grid(row=1, column=col)
+            ctk.CTkLabel(
+                box_input,
+                text=testo,
+                fg_color="transparent",
+                text_color="white",
+                font=font_lbl
+            ).grid(row=0, column=col, padx=18, pady=(6, 4))
 
-        # Tipo di gara: combobox EDITABILE (state="normal": scegli dalla tendina o scrivi)
-        stile = ttk.Style(self)
-        stile.theme_use("clam")  # il tema di default ignora i colori personalizzati
-        stile.configure("TCombobox", fieldbackground=GREY, background=GREY,
-                        foreground="black", arrowcolor="#444", borderwidth=0)
-        ttk.Combobox(self, textvariable=self.tipo, values=TIPI_GARA, state="normal",
-                     font=font_in, justify="center", width=20
-                     ).grid(row=2, column=0, pady=(4, 0), ipady=3)
+        # Tipo, Squadra, Suffisso: ComboBox editabili; i valori nuovi vengono memorizzati
+        for col, chiave in enumerate(("tipo", "squadra", "suffisso")):
+            combo = ctk.CTkComboBox(
+                box_input,
+                variable=self.variabili[chiave],
+                values=self.elenchi[chiave] or [""],
+                state="normal",
+                fg_color=GREY,
+                text_color="black",
+                button_color="#dcdcdc",
+                button_hover_color="#cccccc",
+                dropdown_fg_color=GREY,
+                dropdown_text_color="black",
+                dropdown_font=font_in,
+                corner_radius=BORDER_RADIUS,
+                border_width=0,
+                font=font_in,
+                justify="center",
+                width=300,
+                height=52
+            )
+            combo.grid(row=1, column=col, padx=18, pady=(4, 0))
+            self.combo[chiave] = combo
 
-        for col, var in ((1, self.squadra), (2, self.suffisso)):
-            tk.Entry(self, textvariable=var, bg=GREY, relief="flat", font=font_in,
-                     justify="center", width=22
-                     ).grid(row=2, column=col, pady=(4, 0), ipady=5)
+        # Rettangolo lungo arrotondato: nome file risultante (largo quanto i 3 input)
+        ctk.CTkLabel(
+            self,
+            textvariable=self.nome_file,
+            fg_color=GREY,
+            text_color="black",
+            corner_radius=BORDER_RADIUS,
+            font=font_nome,
+            width=500,
+            height=52
+        ).grid(row=2, column=0, pady=(26, 20))
 
-        # Rettangolo lungo: nome file risultante (una Label: sola lettura)
-        tk.Label(self, textvariable=self.nome_file, bg=GREY, font=font_in,
-                 width=42, pady=4).grid(row=3, column=0, columnspan=3, pady=(18, 18))
-
-        # I 4 riquadri con il flusso delle camere
+        # I 4 riquadri con il flusso delle camere (si ridimensionano con la finestra)
         riga = tk.Frame(self, bg=BG)
-        riga.grid(row=4, column=0, columnspan=3)
-        vuota = ImageTk.PhotoImage(Image.new("RGB", THUMB, GREY))
+        riga.grid(row=3, column=0, sticky="ew", padx=24)
+        for i in range(N_CAM):
+            riga.columnconfigure(i, weight=1)
+
+        img_vuota = arrotonda_immagine(Image.new("RGB", self.thumb_dim, BLACK), RADIUS_CAM, BG)
+        vuota = ImageTk.PhotoImage(img_vuota)
         self.vuota = vuota
         self.riquadri = []
         for i in range(N_CAM):
-            lbl = tk.Label(riga, image=vuota, bg=GREY, bd=0)
-            lbl.grid(row=0, column=i, padx=10)
+            lbl = tk.Label(riga, image=vuota, bg=BG, bd=0)
+            lbl.grid(row=0, column=i, padx=12)
             self.riquadri.append(lbl)
 
-        tk.Button(self, text="SCATTA", command=self.scatta, bg=ORANGE, fg="white",
-                  activebackground="#d98100", activeforeground="white", relief="flat",
-                  font=("Segoe UI", 13), padx=20, pady=2, cursor="hand2"
-                  ).grid(row=5, column=0, columnspan=3, pady=(22, 0))
+        # Bottone SCATTA arrotondato e più grande
+        ctk.CTkButton(
+            self,
+            text="SCATTA",
+            command=self.scatta,
+            fg_color=ORANGE,
+            hover_color="#d98100",
+            text_color="white",
+            corner_radius=24,
+            font=font_btn,
+            width=280,
+            height=64,
+            cursor="hand2"
+        ).grid(row=4, column=0, pady=(24, 0))
 
-        tk.Label(self, textvariable=self.stato, bg=BG, fg="white", font=("Segoe UI", 10),
-                 wraplength=740).grid(row=6, column=0, columnspan=3, pady=(12, 0))
+        # Stato in basso
+        ctk.CTkLabel(
+            self,
+            textvariable=self.stato,
+            fg_color="transparent",
+            text_color="white",
+            font=font_stato,
+            wraplength=1300
+        ).grid(row=5, column=0, pady=(12, 24))
+
+    # ---------- Ridimensionamento dinamico ----------
+    def aggiorna_dimensioni(self, event):
+        """Ricalcola la dimensione 16:9 delle 4 anteprime in base alla larghezza/altezza finestra."""
+        if event.widget is not self:
+            return
+        w_finestra = event.width
+        h_finestra = event.height
+
+        # Calcola la larghezza massima per ogni camera lasciando margini comodi
+        spazio_orizzontale = w_finestra - 140
+        cam_w = max(180, int(spazio_orizzontale / N_CAM))
+        cam_h = int(cam_w * 9 / 16)
+
+        # Limita l'altezza massima al 44% dello schermo per lasciare respiro alle scritte più grandi
+        max_h = max(120, int(h_finestra * 0.44))
+        if cam_h > max_h:
+            cam_h = max_h
+            cam_w = int(cam_h * 16 / 9)
+
+        self.thumb_dim = (cam_w, cam_h)
 
     # ---------- Logica ----------
     def aggiorna_nome(self, *_):
@@ -313,10 +418,23 @@ class App(tk.Tk):
         suffisso = pulisci(self.suffisso.get())
         self.nome_file.set(f"{squadra}_{suffisso}" if squadra or suffisso else "")
 
+    def aggiungi_voce(self, chiave: str):
+        """Se il testo scritto non e' ancora nell'elenco lo aggiunge e lo rende selezionabile dalla lista."""
+        valore = self.variabili[chiave].get().strip()
+        if not valore:
+            return
+        lista = self.elenchi[chiave]
+        if any(valore.casefold() == v.casefold() for v in lista):
+            return
+        lista.append(valore)
+        lista.sort(key=str.casefold)
+        self.combo[chiave].configure(values=lista)
+        salva_elenchi(self.elenchi)
+
     def aggiorna_anteprime(self):
-        """Mostra l'ultima anteprima di ogni camera e poi si riprogramma da sola (niente while True)."""
+        """Mostra l'ultima anteprima di ogni camera e poi si riprogramma da sola."""
         for i, cam in enumerate(self.cams):
-            self.foto[i] = ImageTk.PhotoImage(cam.miniatura(THUMB))
+            self.foto[i] = ImageTk.PhotoImage(cam.miniatura(self.thumb_dim))
             self.riquadri[i].configure(image=self.foto[i])
         self.after(INTERVALLO_MS, self.aggiorna_anteprime)
 
@@ -329,8 +447,6 @@ class App(tk.Tk):
             self.stato.set("Inserisci sia la squadra sia il suffisso.")
             return
 
-        # Si prendono i fotogrammi uno dopo l'altro, subito: sono gia in memoria (letti dai thread),
-        # quindi il click non aspetta le camere e gli scatti sono praticamente simultanei.
         frames = [cam.frame_bgr() for cam in self.cams]
         mancanti = [str(i + 1) for i, f in enumerate(frames) if f is None]
         if len(mancanti) == N_CAM:
@@ -342,10 +458,8 @@ class App(tk.Tk):
         try:
             cartella.mkdir(parents=True, exist_ok=True)
             n = prossimo_numero(cartella, base)
-            # si codificano solo le camere attive; il numero camN resta quello della camera,
-            # quindi con la CAM2 spenta si salvano cam1, cam3, cam4 e il buco si vede nei nomi
             jpegs = {i: codifica_jpeg(f) for i, f in enumerate(frames) if f is not None}
-            for i, dati in jpegs.items():              # prima si codifica tutto, poi si scrive
+            for i, dati in jpegs.items():
                 (cartella / f"{base}_{n:02d}_cam{i + 1}.jpg").write_bytes(dati)
         except (OSError, RuntimeError, cv2.error) as e:
             self.stato.set(f"Errore di salvataggio: {e}")
@@ -356,8 +470,13 @@ class App(tk.Tk):
             msg += f" - ATTENZIONE: serie incompleta, mancano le camere {', '.join(mancanti)}."
         self.stato.set(msg)
 
+        # Scatto riuscito: memorizzo i valori nuovi negli elenchi e svuoto i campi
+        for chiave in ("tipo", "squadra", "suffisso"):
+            self.aggiungi_voce(chiave)
+            self.variabili[chiave].set("")
+
     def chiudi(self):
-        """Ferma i thread e rilascia le camere prima di chiudere (altrimenti restano occupate)."""
+        """Ferma i thread e rilascia le camere prima di chiudere."""
         for cam in self.cams:
             cam.segnala_stop()
         for cam in self.cams:
