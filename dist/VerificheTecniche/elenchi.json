@@ -1,0 +1,15 @@
+{
+  "tipo": [
+    "Gara",
+    "Libere",
+    "prova",
+    "Qualifiche",
+    "Sprint"
+  ],
+  "squadra": [
+    "prova"
+  ],
+  "suffisso": [
+    "qualità"
+  ]
+}
