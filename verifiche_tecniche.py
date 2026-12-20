@@ -26,12 +26,12 @@ ORANGE = "#F29100"
 BORDER_RADIUS=26
 N_CAM = 4
 THUMB_DEFAULT = (320, 180)  # dimensione iniziale 16:9, poi si adatta allo schermo
-RADIUS_CAM = 16             # raggio arrotondamento anteprime telecamere
+RADIUS_CAM = 16             # raggio arrotondamento anterime telecamere
 INTERVALLO_MS = 40          # ~25 aggiornamenti al secondo delle anteprime
 TIPI_GARA = ["Libere", "Qualifiche", "Sprint", "Gara"]
 
 # ---------- Costanti camere ----------
-CAMERA_INDICI = [1, 2, 3, 4]
+CAMERA_INDICI = [0, 1, 2, 3]
 RISOLUZIONE = (1920, 1080)     # (larghezza, altezza) richiesta a ogni camera
 USA_MJPG = True                # la camera comprime lei in MJPG: serve per stare nella banda USB
 QUALITA_JPEG = 95              # qualita' del JPEG scritto su disco (0-100)
